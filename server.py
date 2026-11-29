@@ -1843,20 +1843,34 @@ def cleanup_small_side_face_folders(folderId):
     except Exception as e:
         print(f"❌ Error in cleanup_small_side_face_folders: {str(e)}")
  
-def process_face_clustering_in_background(image_keys, folderId, userId, folder_name, isLastBatch=False):
+def process_face_clustering_in_background(
+    image_keys,
+    folderId,
+    userId,
+    folder_name,
+    isLastBatch=False
+):
     if not try_acquire_clustering_lock(folderId, isLastBatch):
-        print(f"⏩ Background task SKIPPED for folder {folderId} — already in progress")
+        print(
+            f"⏩ Background task SKIPPED for folder {folderId} "
+            f"— already in progress"
+        )
         return
+
     try:
         BATCH_SIZE = 10
         DISPLAY_PAD_RATIO = 0.60
         MIN_GOOD_FACE_SIZE = 90
 
-        print(f"Total Images Found = {len(image_keys)}")
+        # Duplicate S3 keys remove
+        image_keys = list(dict.fromkeys(image_keys or []))
+
+        print(f"📸 Total new images to process: {len(image_keys)}")
 
         # =====================================================
-        # STAGE 0: LOAD EXISTING PERSONS FIRST
+        # STAGE 0: LOAD EXISTING PERSONS
         # =====================================================
+
         folder_doc = Folder.objects(id=folderId).first()
 
         if not folder_doc:
@@ -1875,23 +1889,30 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
             ):
                 existing_people.append({
                     "sub_id": str(sf._id),
-                    "embedding": np.asarray(sf_embedding, dtype=np.float32),
-                    "sf": sf,
+                    "embedding": np.asarray(
+                        sf_embedding,
+                        dtype=np.float32
+                    ),
+                    "sf": sf
                 })
 
         print(
-            f"🔎 Existing persons loaded FIRST: "
+            f"🔎 Existing persons loaded: "
             f"{len(existing_people)}"
         )
 
         valid_subfolders = []
+        all_valid_candidates = []
+
         merged_count = 0
         removed_side_count = 0
 
         # =====================================================
-        # HELPER: SELECT BEST FACE FROM A GROUP
+        # HELPER: SELECT BEST FACE FROM A PERSON GROUP
         # =====================================================
+
         def build_group(group_metadata):
+
             group = {
                 "images": [],
                 "best_crop_key": None,
@@ -1899,28 +1920,23 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                 "best_display_coords": None,
                 "max_score": -1,
                 "best_sharpness": -1,
-                "best_is_side": True,
+                "best_is_side": False,
                 "best_is_smile": False,
                 "best_face_size": 0,
-                "best_embedding": None,
-                "all_frontal_embeddings": [],
+                "best_embedding": None
             }
 
             for metadata in group_metadata:
+
                 key = metadata["key"]
 
                 if key not in group["images"]:
                     group["images"].append(key)
 
-                if not metadata["is_side"]:
-                    group["all_frontal_embeddings"].append(
-                        metadata["embedding"]
-                    )
-
-                # Best face selection ke liye image load
                 image = read_s3_image(key)
 
                 if image is None:
+                    print(f"⚠️ Could not load image: {key}")
                     continue
 
                 x1 = metadata["crop_x1"]
@@ -1934,6 +1950,7 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                     continue
 
                 sharpness = compute_sharpness(crop)
+
                 face_size = min(
                     metadata["face_w"],
                     metadata["face_h"]
@@ -1941,14 +1958,12 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
 
                 new_priority = (
                     1 if face_size >= MIN_GOOD_FACE_SIZE else 0,
-                    0 if metadata["is_side"] else 1,
-                    1 if metadata["is_smile"] else 0,
+                    1 if metadata["is_smile"] else 0
                 )
 
                 old_priority = (
                     1 if group["best_face_size"] >= MIN_GOOD_FACE_SIZE else 0,
-                    0 if group["best_is_side"] else 1,
-                    1 if group["best_is_smile"] else 0,
+                    1 if group["best_is_smile"] else 0
                 )
 
                 should_replace = False
@@ -1960,6 +1975,7 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                     should_replace = True
 
                 elif new_priority == old_priority:
+
                     det_close = (
                         metadata["det_score"]
                         >= group["max_score"] - 0.05
@@ -1978,6 +1994,7 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                         should_replace = True
 
                 if should_replace:
+
                     group["best_crop_key"] = key
 
                     group["best_crop_coords"] = (
@@ -1988,15 +2005,19 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                         metadata["disp_x1"],
                         metadata["disp_y1"],
                         metadata["disp_x2"],
-                        metadata["disp_y2"],
+                        metadata["disp_y2"]
                     )
 
                     group["max_score"] = metadata["det_score"]
                     group["best_sharpness"] = sharpness
-                    group["best_is_side"] = metadata["is_side"]
+                    group["best_is_side"] = False
                     group["best_is_smile"] = metadata["is_smile"]
                     group["best_face_size"] = face_size
+
                     group["best_embedding"] = metadata["embedding"]
+
+                del image
+                del crop
 
             if group["best_crop_key"] is None:
                 return None
@@ -2004,12 +2025,14 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
             return group
 
         # =====================================================
-        # STAGE 1: PROCESS IMAGES 10-10
+        # STAGE 1: PROCESS ONLY NEW IMAGES
         # =====================================================
+
         for batch_number, start in enumerate(
             range(0, len(image_keys), BATCH_SIZE),
             start=1
         ):
+
             keys = image_keys[start:start + BATCH_SIZE]
 
             print(
@@ -2017,200 +2040,506 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                 f"| Images: {len(keys)}"
             )
 
-            print_memory(f"BATCH {batch_number} - BEFORE IMAGE LOAD")
-
-
-            imgs = [read_s3_image(k) for k in keys]
-
-            batch_images = {
-                key: img
-                for key, img in zip(keys, imgs)
-                if img is not None
-            }
-
-            print_memory(f"BATCH {batch_number} - AFTER IMAGE LOAD")
-
             batch_candidates = []
 
-            for img, key in zip(imgs, keys):
-                if img is None:
-                    continue
+            for key in keys:
 
-                faces = searcher.app.get(img)
-
-                for face in faces:
-                    det_score = float(
-                        getattr(face, "det_score", 1.0)
-                    )
-
-                    if det_score < 0.65:
-                        continue
-
-                    x1, y1, x2, y2 = map(int, face.bbox)
-
-                    face_w = x2 - x1
-                    face_h = y2 - y1
-
-                    if face_w < 35 or face_h < 35:
-                        continue
-
-                    h, w = img.shape[:2]
-
-                    pad_x = int(face_w * 0.20)
-                    pad_y = int(face_h * 0.20)
-
-                    crop_x1 = max(0, x1 - pad_x)
-                    crop_y1 = max(0, y1 - pad_y)
-                    crop_x2 = min(w, x2 + pad_x)
-                    crop_y2 = min(h, y2 + pad_y)
-
-                    face_crop = img[
-                        crop_y1:crop_y2,
-                        crop_x1:crop_x2
-                    ]
-
-                    if face_crop.size == 0:
-                        continue
-
-                    disp_pad_x = int(face_w * DISPLAY_PAD_RATIO)
-                    disp_pad_y = int(face_h * DISPLAY_PAD_RATIO)
-
-                    disp_x1 = max(0, x1 - disp_pad_x)
-                    disp_y1 = max(0, y1 - disp_pad_y)
-                    disp_x2 = min(w, x2 + disp_pad_x)
-                    disp_y2 = min(h, y2 + disp_pad_y)
-
-                    if is_blurry_face(face_crop):
-                        print(f"🚫 Blurry face rejected: {key}")
-                        continue
-
-                    batch_candidates.append({
-                        "key": key,
-                        "crop_x1": crop_x1,
-                        "crop_y1": crop_y1,
-                        "crop_x2": crop_x2,
-                        "crop_y2": crop_y2,
-                        "disp_x1": disp_x1,
-                        "disp_y1": disp_y1,
-                        "disp_x2": disp_x2,
-                        "disp_y2": disp_y2,
-                        "det_score": det_score,
-                        "embedding": np.asarray(
-                            face.embedding,
-                            dtype=np.float32
-                        ),
-                        "is_side": is_side_face(face),
-                        "is_smile": is_smiling_face(face_crop),
-                        "face_w": face_w,
-                        "face_h": face_h,
-                    })
-
-            print_memory(f"BATCH {batch_number} - AFTER INSIGHTFACE")
-
-
-            if not batch_candidates:
-                print("⚠️ No face candidates in this batch")
-
-                del imgs
-                del batch_images
-                del batch_candidates
-                continue
-
-            # =================================================
-            # STAGE 2: MOBILENET HUMAN FACE FILTER
-            # =================================================
-            crops = [
-                batch_images[c["key"]][
-                    c["crop_y1"]:c["crop_y2"],
-                    c["crop_x1"]:c["crop_x2"]
-                ]
-                for c in batch_candidates
-            ]
-
-            human_results = is_real_human_face_batch(crops)
-
-            print_memory(f"BATCH {batch_number} - AFTER MOBILENET")
-
-            valid_candidates = []
-
-            for candidate, (is_human, score) in zip(
-                batch_candidates,
-                human_results
-            ):
-                if not is_human:
-                    print(
-                        f"🚫 Non-human rejected "
-                        f"(score={score:.2f}): {candidate['key']}"
-                    )
-                    continue
-
-                valid_candidates.append(candidate)
-
-            del crops
-            del human_results
-            del batch_candidates
-            del imgs
-            del batch_images
-
-            if not valid_candidates:
-                continue
-
-            # =================================================
-            # STAGE 3: EXISTING PERSON MATCHING FIRST
-            # =================================================
-            matched_groups = {}
-            unmatched_candidates = []
-
-            for candidate in valid_candidates:
-                matched_sub_id = find_matching_person(
-                    candidate["embedding"],
-                    existing_people
-                )
-
-                if matched_sub_id:
-                    matched_groups.setdefault(
-                        matched_sub_id, []
-                    ).append(candidate)
-
-                    print(
-                        f"✅ Existing person matched: "
-                        f"{matched_sub_id} | {candidate['key']}"
-                    )
-                else:
-                    unmatched_candidates.append(candidate)
-
-            # =================================================
-            # STAGE 4: TAG MATCHED EXISTING PERSONS
-            # =================================================
-            for sub_id, matched_faces in matched_groups.items():
-
-                group_keys = list({
-                    face["key"] for face in matched_faces
-                })
-
-                group_filenames = [
-                    key.split("/")[-1]
-                    for key in group_keys
-                    if "/" in key
-                ]
+                img = None
+                faces = []
 
                 try:
-                    folder_filter = Q(mainFolderId=folderId)
+                    img = read_s3_image(key)
+
+                    if img is None:
+                        print(f"⚠️ Image could not be loaded: {key}")
+                        continue
+
+                    faces = searcher.app.get(img)
+
+                    for face in faces:
+
+                        det_score = float(
+                            getattr(face, "det_score", 1.0)
+                        )
+
+                        if det_score < 0.65:
+                            continue
+
+                        # ---------------------------------
+                        # FACE SIZE CHECK
+                        # ---------------------------------
+
+                        x1, y1, x2, y2 = map(
+                            int,
+                            face.bbox
+                        )
+
+                        face_w = x2 - x1
+                        face_h = y2 - y1
+
+                        if face_w < 35 or face_h < 35:
+                            continue
+
+                        # ---------------------------------
+                        # SIDE FACE FILTER
+                        # ---------------------------------
+
+                        if is_side_face(face):
+                            print(
+                                f"⏭️ Side face ignored: {key}"
+                            )
+                            continue
+
+                        # ---------------------------------
+                        # FACE CROP
+                        # ---------------------------------
+
+                        h, w = img.shape[:2]
+
+                        pad_x = int(face_w * 0.20)
+                        pad_y = int(face_h * 0.20)
+
+                        crop_x1 = max(0, x1 - pad_x)
+                        crop_y1 = max(0, y1 - pad_y)
+                        crop_x2 = min(w, x2 + pad_x)
+                        crop_y2 = min(h, y2 + pad_y)
+
+                        face_crop = img[
+                            crop_y1:crop_y2,
+                            crop_x1:crop_x2
+                        ]
+
+                        if face_crop.size == 0:
+                            continue
+
+                        if is_blurry_face(face_crop):
+                            print(
+                                f"🚫 Blurry face rejected: {key}"
+                            )
+                            continue
+
+                        # ---------------------------------
+                        # DISPLAY CROP COORDINATES
+                        # ---------------------------------
+
+                        disp_pad_x = int(
+                            face_w * DISPLAY_PAD_RATIO
+                        )
+
+                        disp_pad_y = int(
+                            face_h * DISPLAY_PAD_RATIO
+                        )
+
+                        disp_x1 = max(0, x1 - disp_pad_x)
+                        disp_y1 = max(0, y1 - disp_pad_y)
+                        disp_x2 = min(w, x2 + disp_pad_x)
+                        disp_y2 = min(h, y2 + disp_pad_y)
+
+                        batch_candidates.append({
+                            "key": key,
+
+                            "crop_x1": crop_x1,
+                            "crop_y1": crop_y1,
+                            "crop_x2": crop_x2,
+                            "crop_y2": crop_y2,
+
+                            "disp_x1": disp_x1,
+                            "disp_y1": disp_y1,
+                            "disp_x2": disp_x2,
+                            "disp_y2": disp_y2,
+
+                            "det_score": det_score,
+
+                            "embedding": np.asarray(
+                                face.embedding,
+                                dtype=np.float32
+                            ),
+
+                            "is_side": False,
+                            "is_smile": is_smiling_face(face_crop),
+
+                            "face_w": face_w,
+                            "face_h": face_h
+                        })
+
+                        del face_crop
+
+                except Exception as image_error:
+
+                    print(
+                        f"❌ Image processing failed: "
+                        f"{key} | {image_error}"
+                    )
+
+                finally:
+
+                    # Attempted image ko done mark karo.
+                    # Error/no face hone par bhi retry nahi hoga.
+
+                    try:
+                        filename = key.split("/")[-1]
+
+                        WebLinks.objects(
+                            Q(mainFolderId=folderId) &
+                            (
+                                Q(thumbnailKey=key) |
+                                Q(originalKey=key) |
+                                Q(thumbnailKey=filename) |
+                                Q(originalKey=filename)
+                            )
+                        ).update(
+                            set__recognitionDone=True
+                        )
+
+                        print(
+                            f"✅ Recognition marked done: {filename}"
+                        )
+
+                    except Exception as db_error:
+
+                        print(
+                            f"❌ Recognition status update failed: "
+                            f"{key} | {db_error}"
+                        )
+
+                    if img is not None:
+                        del img
+
+                    del faces
+
+            print(
+                f"🔍 Batch {batch_number} detected candidates: "
+                f"{len(batch_candidates)}"
+            )
+
+            # =================================================
+            # STAGE 2: REAL HUMAN FACE FILTER
+            # =================================================
+
+            if not batch_candidates:
+                gc.collect()
+                continue
+
+            crops = []
+
+            for candidate in batch_candidates:
+
+                image = read_s3_image(candidate["key"])
+
+                if image is None:
+                    crops.append(None)
+                    continue
+
+                crop = image[
+                    candidate["crop_y1"]:candidate["crop_y2"],
+                    candidate["crop_x1"]:candidate["crop_x2"]
+                ]
+
+                crops.append(crop)
+
+                del image
+
+            valid_filter_candidates = []
+            valid_filter_crops = []
+            valid_indexes = []
+
+            for index, crop in enumerate(crops):
+
+                if crop is None or crop.size == 0:
+                    continue
+
+                valid_filter_candidates.append(
+                    batch_candidates[index]
+                )
+
+                valid_filter_crops.append(crop)
+                valid_indexes.append(index)
+
+            if valid_filter_crops:
+
+                human_results = is_real_human_face_batch(
+                    valid_filter_crops
+                )
+
+                for candidate, result in zip(
+                    valid_filter_candidates,
+                    human_results
+                ):
+
+                    is_human, score = result
+
+                    if not is_human:
+                        print(
+                            f"🚫 Non-human rejected "
+                            f"(score={score:.2f}): "
+                            f"{candidate['key']}"
+                        )
+                        continue
+
+                    all_valid_candidates.append(candidate)
+
+            del crops
+            del valid_filter_candidates
+            del valid_filter_crops
+            del valid_indexes
+            del batch_candidates
+
+            gc.collect()
+
+            print_memory(
+                f"BATCH {batch_number} - AFTER CLEANUP"
+            )
+
+        print(
+            f"\n✅ Total valid frontal candidates: "
+            f"{len(all_valid_candidates)}"
+        )
+
+        # =====================================================
+        # STAGE 3: MATCH ALL NEW FACES WITH EXISTING PERSONS
+        # =====================================================
+
+        matched_groups = {}
+        unmatched_candidates = []
+
+        for candidate in all_valid_candidates:
+
+            matched_sub_id = find_matching_person(
+                candidate["embedding"],
+                existing_people
+            )
+
+            if matched_sub_id:
+
+                matched_groups.setdefault(
+                    matched_sub_id,
+                    []
+                ).append(candidate)
+
+                print(
+                    f"✅ Existing person matched: "
+                    f"{matched_sub_id} | {candidate['key']}"
+                )
+
+            else:
+
+                unmatched_candidates.append(candidate)
+
+        # =====================================================
+        # STAGE 4: TAG EXISTING PERSONS
+        # Existing embedding will NOT change
+        # =====================================================
+
+        for sub_id, matched_faces in matched_groups.items():
+
+            group_keys = list({
+                face["key"]
+                for face in matched_faces
+            })
+
+            group_filenames = list({
+                key.split("/")[-1]
+                for key in group_keys
+            })
+
+            try:
+
+                key_filter = (
+                    Q(thumbnailKey__in=group_keys) |
+                    Q(originalKey__in=group_keys) |
+                    Q(thumbnailKey__in=group_filenames) |
+                    Q(originalKey__in=group_filenames)
+                )
+
+                WebLinks.objects(
+                    Q(mainFolderId=folderId) & key_filter
+                ).update(
+                    add_to_set__folderIds=sub_id
+                )
+
+            except Exception as e:
+
+                print(
+                    f"❌ Existing person tagging failed "
+                    f"{sub_id}: {e}"
+                )
+
+            actual_count = WebLinks.objects(
+                folderIds=sub_id
+            ).count()
+
+            person_data = next(
+                (
+                    person for person in existing_people
+                    if person["sub_id"] == sub_id
+                ),
+                None
+            )
+
+            if person_data:
+
+                # Sirf count update hoga.
+                # Existing embedding bilkul unchanged rahega.
+
+                person_data["sf"].personCount = actual_count
+
+            merged_count += 1
+
+            print(
+                f"🔁 Existing person tagged: {sub_id} "
+                f"| Count: {actual_count}"
+            )
+
+        # =====================================================
+        # STAGE 5: GLOBAL DBSCAN ON ALL UNMATCHED NEW FACES
+        # =====================================================
+
+        if unmatched_candidates:
+
+            print(
+                f"🧩 Total unmatched faces for DBSCAN: "
+                f"{len(unmatched_candidates)}"
+            )
+
+            unmatched_embeddings = np.asarray(
+                [
+                    candidate["embedding"]
+                    for candidate in unmatched_candidates
+                ],
+                dtype=np.float32
+            )
+
+            clustering = DBSCAN(
+                eps=EPS,
+                min_samples=1,
+                metric="cosine"
+            )
+
+            labels = clustering.fit_predict(
+                unmatched_embeddings
+            )
+
+            del clustering
+            del unmatched_embeddings
+
+            new_person_groups = {}
+
+            for label, candidate in zip(
+                labels,
+                unmatched_candidates
+            ):
+
+                group_id = int(label)
+
+                new_person_groups.setdefault(
+                    group_id,
+                    []
+                ).append(candidate)
+
+            print(
+                f"🆕 New person groups found: "
+                f"{len(new_person_groups)}"
+            )
+
+            # =================================================
+            # STAGE 6: CREATE NEW PERSON FOLDERS
+            # =================================================
+
+            for group_id, group_candidates in new_person_groups.items():
+
+                group_data = build_group(group_candidates)
+
+                if not group_data:
+                    continue
+
+                # First frontal face embedding only.
+                # New person's centroid isi se initialize hoga.
+
+                representative_embedding = np.asarray(
+                    group_candidates[0]["embedding"],
+                    dtype=np.float32
+                )
+
+                group_keys = group_data["images"]
+
+                group_filenames = list({
+                    key.split("/")[-1]
+                    for key in group_keys
+                })
+
+                best_image = read_s3_image(
+                    group_data["best_crop_key"]
+                )
+
+                if best_image is None:
+                    print(
+                        f"⚠️ Best image not found: "
+                        f"{group_data['best_crop_key']}"
+                    )
+                    continue
+
+                x1, y1, x2, y2 = (
+                    group_data["best_crop_coords"]
+                )
+
+                dx1, dy1, dx2, dy2 = (
+                    group_data["best_display_coords"]
+                )
+
+                face_crop = best_image[y1:y2, x1:x2]
+
+                display_crop = best_image[
+                    dy1:dy2,
+                    dx1:dx2
+                ]
+
+                if (
+                    face_crop.size == 0
+                    or display_crop.size == 0
+                ):
+                    print(
+                        f"⚠️ Invalid crop for group: {group_id}"
+                    )
+                    del best_image
+                    continue
+
+                person_id = str(uuid.uuid4())
+
+                crop_key, crop_url = upload_face_crop(
+                    display_crop,
+                    folderId,
+                    person_id
+                )
+
+                del best_image
+                del face_crop
+                del display_crop
+
+                sub_id = str(bson.ObjectId())
+
+                # ---------------------------------------------
+                # TAG ALL IMAGES OF THIS NEW PERSON
+                # ---------------------------------------------
+
+                try:
 
                     key_filter = (
-                        Q(thumbnailKey__in=group_keys)
-                        | Q(originalKey__in=group_keys)
-                        | Q(thumbnailKey__in=group_filenames)
-                        | Q(originalKey__in=group_filenames)
+                        Q(thumbnailKey__in=group_keys) |
+                        Q(originalKey__in=group_keys) |
+                        Q(thumbnailKey__in=group_filenames) |
+                        Q(originalKey__in=group_filenames)
                     )
 
                     WebLinks.objects(
-                        folder_filter & key_filter
-                    ).update(add_to_set__folderIds=sub_id)
+                        Q(mainFolderId=folderId) & key_filter
+                    ).update(
+                        add_to_set__folderIds=sub_id
+                    )
 
                 except Exception as e:
+
                     print(
-                        f"❌ Existing person tagging failed "
+                        f"❌ New person tagging failed "
                         f"{sub_id}: {e}"
                     )
 
@@ -2218,294 +2547,67 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                     folderIds=sub_id
                 ).count()
 
-                person_data = next(
-                    (
-                        p for p in existing_people
-                        if p["sub_id"] == sub_id
+                subfolder = SubFolder(
+                    _id=sub_id,
+                    folderName="Person",
+                    type="others",
+                    userId=userId,
+                    personCount=actual_count,
+                    isPersonFolder=True,
+                    isSideFace=False,
+
+                    embedding=list(
+                        map(float, representative_embedding)
                     ),
-                    None
+
+                    folderDp={
+                        "fileUrl": crop_url,
+                        "thumbnailUrl": crop_url,
+                        "s3Key": crop_key,
+                        "thumbnailKey": crop_key
+                    }
                 )
 
-                if person_data:
-                    sf = person_data["sf"]
-
-                    old_count = sf.personCount or 1
-
-                    frontal_embeddings = [
-                        f["embedding"]
-                        for f in matched_faces
-                        if not f["is_side"]
-                    ]
-
-                    # Frontal embeddings ko preference
-                    if frontal_embeddings:
-                        new_embedding = np.mean(
-                            np.asarray(
-                                frontal_embeddings,
-                                dtype=np.float32
-                            ),
-                            axis=0
-                        )
-                    else:
-                        new_embedding = matched_faces[0]["embedding"]
-
-                    updated_embedding = update_running_centroid(
-                        person_data["embedding"],
-                        old_count,
-                        new_embedding
-                    )
-
-                    person_data["embedding"] = np.asarray(
-                        updated_embedding,
-                        dtype=np.float32
-                    )
-
-                    sf.embedding = list(
-                        map(float, updated_embedding)
-                    )
-
-                    sf.personCount = actual_count
-
-                merged_count += 1
+                valid_subfolders.append(subfolder)
 
                 print(
-                    f"🔁 Existing person updated: {sub_id} "
-                    f"| Tagged count: {actual_count}"
+                    f"🆕 New person created: {sub_id} "
+                    f"| Images: {actual_count}"
                 )
 
-            # =================================================
-            # STAGE 5: DBSCAN ONLY ON UNMATCHED FACES
-            # =================================================
-            if unmatched_candidates:
-
-                print(
-                    f"🧩 Unmatched faces for DBSCAN: "
-                    f"{len(unmatched_candidates)}"
-                )
-
-                unmatched_embeddings = np.asarray(
-                    [
-                        c["embedding"]
-                        for c in unmatched_candidates
-                    ],
-                    dtype=np.float32
-                )
-
-                clustering = DBSCAN(
-                    eps=EPS,
-                    min_samples=MIN_SAMPLES,
-                    metric="cosine"
-                )
-
-                labels = clustering.fit_predict(
-                    unmatched_embeddings
-                )
-
-                del clustering
-                del unmatched_embeddings
-
-                batch_groups = {}
-
-
-                for label, candidate in zip(labels, unmatched_candidates):
-
-                    if label == -1:
-                       print(
-                        f"⏭️ DBSCAN noise face skipped: {candidate['key']}"
-                       )
-                       continue
-
-                    group_id = int(label)
-
-                    batch_groups.setdefault(
-                        group_id, []
-                    ).append(candidate)
-
-                print(
-                    f"🧩 New batch clusters: "
-                    f"{len(batch_groups)}"
-                )
-
-                # =============================================
-                # STAGE 6: CREATE ONLY UNMATCHED NEW PERSONS
-                # =============================================
-                for group_id, group_candidates in batch_groups.items():
-
-                    group_data = build_group(group_candidates)
-
-                    if not group_data:
-                        continue
-
-                    representative_embedding = (
-                        compute_cluster_embedding(group_data)
-                    )
-
-                    group_keys = group_data["images"]
-
-                    group_filenames = [
-                        key.split("/")[-1]
-                        for key in group_keys
-                        if "/" in key
-                    ]
-
-                    best_image = read_s3_image(
-                        group_data["best_crop_key"]
-                    )
-
-                    if best_image is None:
-                        print(
-                            f"⚠️ Best image not found: "
-                            f"{group_data['best_crop_key']}"
-                        )
-                        continue
-
-                    x1, y1, x2, y2 = (
-                        group_data["best_crop_coords"]
-                    )
-
-                    dx1, dy1, dx2, dy2 = (
-                        group_data["best_display_coords"]
-                    )
-
-                    face_crop = best_image[y1:y2, x1:x2]
-                    display_crop = best_image[dy1:dy2, dx1:dx2]
-
-                    if (
-                        face_crop.size == 0
-                        or display_crop.size == 0
-                    ):
-                        print(
-                            f"⚠️ Invalid crop for group {group_id}"
-                        )
-                        continue
-
-                    person_id = str(uuid.uuid4())
-
-                    crop_key, crop_url = upload_face_crop(
-                        display_crop,
-                        folderId,
-                        person_id
-                    )
-
-                    del best_image
-                    del face_crop
-                    del display_crop
-
-                    sub_id = str(bson.ObjectId())
-
-                    try:
-                        folder_filter = Q(mainFolderId=folderId)
-
-                        key_filter = (
-                            Q(thumbnailKey__in=group_keys)
-                            | Q(originalKey__in=group_keys)
-                            | Q(thumbnailKey__in=group_filenames)
-                            | Q(originalKey__in=group_filenames)
-                        )
-
-                        WebLinks.objects(
-                            folder_filter & key_filter
-                        ).update(add_to_set__folderIds=sub_id)
-
-                    except Exception as e:
-                        print(
-                            f"❌ New person tagging failed "
-                            f"{sub_id}: {e}"
-                        )
-
-                    actual_count = WebLinks.objects(
-                        folderIds=sub_id
-                    ).count()
-
-                    # Existing side-face cleanup behavior
-                    if (
-                        group_data["best_is_side"] is True
-                        and actual_count <= 2
-                    ):
-                        removed_side_count += 1
-
-                        print(
-                            f"🔍 SIDE-FACE FILTER "
-                            f"(Count={actual_count}): {sub_id}"
-                        )
-
-                        try:
-                            s3.delete_object(
-                                Bucket=S3_BUCKET,
-                                Key=crop_key
-                            )
-                        except Exception as e:
-                            print(
-                                f"⚠️ S3 crop delete failed: {e}"
-                            )
-
-                        WebLinks.objects(
-                            folderIds=sub_id
-                        ).update(pull__folderIds=sub_id)
-
-                        continue
-
-                    subfolder = SubFolder(
-                        _id=sub_id,
-                        folderName="Person",
-                        type="others",
-                        userId=userId,
-                        personCount=actual_count,
-                        isPersonFolder=True,
-                        isSideFace=group_data["best_is_side"],
-                        embedding=list(
-                            map(float, representative_embedding)
-                        ),
-                        folderDp={
-                            "fileUrl": crop_url,
-                            "thumbnailUrl": crop_url,
-                            "s3Key": crop_key,
-                            "thumbnailKey": crop_key,
-                        }
-                    )
-
-                    valid_subfolders.append(subfolder)
-
-                    # IMPORTANT:
-                    # Naya person immediately existing_people mein add.
-                    # Next batch isi embedding se match kar sakta hai.
-                    existing_people.append({
-                        "sub_id": sub_id,
-                        "embedding": np.asarray(
-                            representative_embedding,
-                            dtype=np.float32
-                        ),
-                        "sf": subfolder,
-                    })
-
-                    print(
-                        f"🆕 New person created: {sub_id} "
-                        f"| Batch: {batch_number}"
-                    )
-
-            del valid_candidates
-            del unmatched_candidates
-            del matched_groups
-
-            gc.collect()
-
-            print_memory(f"BATCH {batch_number} - AFTER CLEANUP")
+                gc.collect()
 
         # =====================================================
-        # STAGE 7: FINAL DB SAVE
+        # STAGE 7: FINAL DATABASE SAVE
         # =====================================================
+
         folder_doc = Folder.objects(id=folderId).first()
 
         if not folder_doc:
             print("❌ Folder not found during final save")
             return
 
-        current_person_count = folder_doc.totalPersonCount or 0
-
+        # New person folders append
         folder_doc.subFolders.extend(valid_subfolders)
 
+        # Existing persons: only personCount update
+        for person in existing_people:
+
+            sf = person["sf"]
+
+            for db_sf in folder_doc.subFolders:
+
+                if str(db_sf._id) == person["sub_id"]:
+
+                    db_sf.personCount = sf.personCount
+
+                    # IMPORTANT:
+                    # db_sf.embedding ko update nahi karna.
+                    break
+
         folder_doc.totalPersonCount = (
-            current_person_count + len(valid_subfolders)
+            (folder_doc.totalPersonCount or 0)
+            + len(valid_subfolders)
         )
 
         folder_doc.uniqueFaceCount = (
@@ -2513,39 +2615,33 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
             + len(valid_subfolders)
         )
 
-        # Existing matched persons ki updated embeddings/counts save
-        for person in existing_people:
-            sf = person["sf"]
-
-            for db_sf in folder_doc.subFolders:
-                if str(db_sf._id) == person["sub_id"]:
-                    db_sf.personCount = sf.personCount
-                    db_sf.embedding = sf.embedding
-                    break
-
         folder_doc.save()
 
         print(
             f"✅ FINAL SAVE COMPLETED "
-            f"| New: {len(valid_subfolders)} "
-            f"| Merged: {merged_count} "
-            f"| Side filtered: {removed_side_count}"
+            f"| New persons: {len(valid_subfolders)} "
+            f"| Existing persons matched: {merged_count}"
         )
 
         # =====================================================
-        # STAGE 8: LAST BATCH / BANNER HANDLING
+        # STAGE 8: PENDING LAST BATCH HANDLING
         # =====================================================
+
         folder_doc_check = Folder.objects(id=folderId).first()
 
         pending_flag = (
-            getattr(folder_doc_check, "pendingLastBatch", False)
+            getattr(
+                folder_doc_check,
+                "pendingLastBatch",
+                False
+            )
             if folder_doc_check else False
         )
 
         if pending_flag:
+
             print(
-                "📌 Pending last batch found — "
-                "fresh processing trigger"
+                "📌 Pending last batch found"
             )
 
             Folder.objects(id=folderId).update_one(
@@ -2553,7 +2649,37 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                 set__clusteringStatus="DONE"
             )
 
-            fresh_image_keys = list_s3_images(folder_name)
+            all_fresh_keys = list_s3_images(folder_name)
+
+            pending_links = WebLinks.objects(
+                Q(mainFolderId=folderId) &
+                (
+                    Q(recognitionDone=False) |
+                    Q(recognitionDone__exists=False)
+                )
+            )
+
+            available_keys = set(all_fresh_keys)
+            fresh_image_keys = []
+
+            for link in pending_links:
+
+                for key in [
+                    link.thumbnailKey,
+                    link.originalKey
+                ]:
+
+                    if (
+                        key
+                        and key in available_keys
+                        and key not in fresh_image_keys
+                    ):
+                        fresh_image_keys.append(key)
+
+            print(
+                f"📸 Pending new images: "
+                f"{len(fresh_image_keys)}"
+            )
 
             process_face_clustering_in_background(
                 fresh_image_keys,
@@ -2565,11 +2691,20 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
 
             return
 
+        # =====================================================
+        # STAGE 9: BANNER HANDLING
+        # =====================================================
+
         if isLastBatch:
-            print("🎨 Last batch received, generating banner...")
+
+            print(
+                "🎨 Last batch received, generating banner..."
+            )
 
             raw_order_id = getattr(
-                folder_doc, "orderId", None
+                folder_doc,
+                "orderId",
+                None
             )
 
             display_order_id = (
@@ -2592,6 +2727,7 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
             )
 
             if banner_result.get("success"):
+
                 banner_url = banner_result.get("bannerUrl")
 
                 print(
@@ -2604,10 +2740,12 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                 )
 
                 try:
+
                     img_response = requests.get(
                         banner_url,
                         timeout=10
                     )
+
                     img_response.raise_for_status()
 
                     image_bytes = io.BytesIO(
@@ -2616,7 +2754,9 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
 
                     response = requests.post(
                         NODE_API_URL,
-                        data={"folderId": str(folderId)},
+                        data={
+                            "folderId": str(folderId)
+                        },
                         files={
                             "leftImage": (
                                 "left_image.jpg",
@@ -2645,14 +2785,17 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
                     image_bytes.close()
 
                 except Exception as req_err:
+
                     print(
                         f"❌ Node.js Banner API Error: {req_err}"
                     )
 
             else:
+
                 print("⚠️ Banner generation failed")
 
         else:
+
             Folder.objects(id=folderId).update_one(
                 set__clusteringStatus="DONE"
             )
@@ -2662,6 +2805,7 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
             )
 
     except Exception as e:
+
         print(
             f"❌ Error in background face recognition: {str(e)}"
         )
@@ -2670,8 +2814,11 @@ def process_face_clustering_in_background(image_keys, folderId, userId, folder_n
             set__clusteringStatus="FAILED"
         )
 
+        import traceback
+        traceback.print_exc()
 
- 
+
+
 @app.post("/count-unique-persons")
 async def count_unique_persons(
     background_tasks: BackgroundTasks,
@@ -2681,49 +2828,136 @@ async def count_unique_persons(
     isLastBatch: bool = Form(False),
 ):
     try:
-        image_keys = list_s3_images(folder_name)
- 
-        if not image_keys:
-            print(f"⚠️ [API] No images found in S3 bucket for folder: {folder_name} (ID: {folderId})")
-            return {"success": False, "message": "No images found in S3 bucket"}
- 
-        # Folder doc se orderId aur folderName fetch kar rahe hain for logging
-        folder_doc = Folder.objects(id=folderId).first()
-        orderId = getattr(folder_doc, "orderId", "N/A") if folder_doc else "N/A"
-        display_name = getattr(folder_doc, "folderName", folder_name) if folder_doc else folder_name
- 
+
+        # =====================================================
+        # STAGE 1: GET ALL S3 IMAGES
+        # =====================================================
+
+        all_image_keys = list_s3_images(folder_name)
+
+        # =====================================================
+        # STAGE 2: FETCH ONLY UNPROCESSED WEBLINKS
+        # =====================================================
+
+        unprocessed_links = WebLinks.objects(
+            Q(mainFolderId=folderId) &
+            (
+                Q(recognitionDone=False) |
+                Q(recognitionDone__exists=False)
+            )
+        )
+
+        available_keys = set(all_image_keys)
+        image_keys = []
+
+        for link in unprocessed_links:
+
+            for key in [
+                link.thumbnailKey,
+                link.originalKey
+            ]:
+
+                if (
+                    key
+                    and key in available_keys
+                    and key not in image_keys
+                ):
+                    image_keys.append(key)
+
+        print(
+            f"📸 Total S3 images: {len(all_image_keys)} "
+            f"| New images to process: {len(image_keys)}"
+        )
+
+        # =====================================================
+        # STAGE 3: NO NEW IMAGES
+        # =====================================================
+
+        if not image_keys and not isLastBatch:
+
+            print(
+                f"⚠️ No new images found for folder: "
+                f"{folder_name} (ID: {folderId})"
+            )
+
+            return {
+                "success": True,
+                "message": "No new images available for face recognition",
+                "totalPhotosFound": 0
+            }
+
+        # =====================================================
+        # STAGE 4: GET FOLDER DETAILS
+        # =====================================================
+
+        folder_doc = Folder.objects(
+            id=folderId
+        ).first()
+
+        if not folder_doc:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Folder not found"
+            )
+
+        orderId = getattr(
+            folder_doc,
+            "orderId",
+            "N/A"
+        )
+
+        display_name = getattr(
+            folder_doc,
+            "folderName",
+            folder_name
+        )
+
         print("\n" + "📥" * 30)
-        print(f"📌 [API RECEIVED] Count Unique Persons Triggered")
-        print(f"📁 Folder Name : {display_name}")
-        print(f"🆔 Folder ID   : {folderId}")
-        print(f"📦 Order ID    : {orderId}")  # ✅ Using orderId key
-        print(f"👤 Customer ID : {userId}")  # ✅ Using customerId
-        print(f"🖼️ S3 Images   : {len(image_keys)} files found")
-        print(f"isLast Batch.    : {isLastBatch}")
+        print("📌 [API RECEIVED] Count Unique Persons Triggered")
+        print(f"📁 Folder Name  : {display_name}")
+        print(f"🆔 Folder ID    : {folderId}")
+        print(f"📦 Order ID     : {orderId}")
+        print(f"👤 Customer ID  : {userId}")
+        print(f"🖼️ New Images   : {len(image_keys)}")
+        print(f"📌 Is Last Batch: {isLastBatch}")
         print("📥" * 30 + "\n")
 
+        # =====================================================
+        # STAGE 5: START BACKGROUND PROCESS
+        # =====================================================
 
-        print(f"=======================.   :{isLastBatch} =================")
         background_tasks.add_task(
             process_face_clustering_in_background,
             image_keys,
             folderId,
-            userId,  # ✅ Passing customerId as userId parameter
+            userId,
             folder_name,
-            isLastBatch,
+            isLastBatch
         )
- 
+
         return {
             "success": True,
-            "message": "Face recognition and clustering started in background.",
+            "message": (
+                "Face recognition and clustering started in background."
+            ),
             "totalPhotosFound": len(image_keys)
         }
- 
+
+    except HTTPException:
+        raise
+
     except Exception as e:
-        print(f"❌ [API ERROR] Failed to initialize face count: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-    
-@app.post("/api/test/generate-banner/{folder_id}")
+
+        print(
+            f"❌ [API ERROR] Failed to initialize face count: {str(e)}"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
+
 async def test_generate_banner_endpoint(folder_id: str):
     """Directly triggers banner scoring logic & Node.js API call only if eventId exists in the folder."""
     try:
