@@ -3,7 +3,8 @@ from mongoengine import (
     StringField,
     ListField,
     DateTimeField,
-    IntField
+    IntField,
+    BooleanField,
 )
 from datetime import datetime
 import bson
@@ -60,6 +61,8 @@ class WebLinks(Document):
     orderById = StringField()
 
     orderByName = StringField()
+
+    recognitionDone = BooleanField(default=False)
 
     type = StringField(
         choices=["image", "video"],
